@@ -7,7 +7,7 @@ BPF_OBJ = build/tc_monitor.bpf.o
 SKEL_DIR = bpf/libbpf
 SKEL = $(SKEL_DIR)/network.skel.h
 
-SRCS = main/main.c handlers/enc_packet.c
+SRCS = main/main.c handlers/packet_dump.c
 
 CFLAGS = -g -O2 -Wall -I$(SKEL_DIR) -I. -Ibpf -Ishared
 LIBS = -lbpf -lelf -lz

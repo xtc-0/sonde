@@ -10,7 +10,7 @@
 #include "libbpf/libbpf_tc.h"
 #include "events/events_net.h"
 #include "network.skel.h"
-#include "handlers/enc_packet.h"
+#include "handlers/packet_dump.h"
 
 /* Default interface when none is given on the command line (usage: app [ifname]). */
 #ifndef IFNAME
@@ -46,7 +46,7 @@ int main(int argc, char* argv[]) {
     if (err)
         goto cleanup;
 
-    rb = ring_buffer__new(bpf_map__fd(skel->maps.rb), handle_enc_packet, NULL, NULL);
+    rb = ring_buffer__new(bpf_map__fd(skel->maps.rb), handle_packet, NULL, NULL);
     if (!rb) {
         err = -errno;
         fprintf(stderr, "Failed to create ring buffer: %s\n", strerror(errno));
