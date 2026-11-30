@@ -1,4 +1,4 @@
-#include "enc_packet.h"
+#include "packet_dump.h"
 
 
 static void print_hex_dump(const __u8 *buf, __u32 len) {
@@ -31,7 +31,7 @@ static void print_hex_dump(const __u8 *buf, __u32 len) {
     }
 }
 
-int handle_enc_packet(void *ctx, void *data, size_t size) {
+int handle_packet(void *ctx, void *data, size_t size) {
     /* Safety check against undersized ring/perf buffer events */
     if (size < sizeof(struct packet) - MAX_PACKET_LEN) {
         fprintf(stderr, "[ERROR] Corrupt event size: %zu bytes\n", size);
