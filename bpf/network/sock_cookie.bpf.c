@@ -53,7 +53,6 @@ static __always_inline bool sock_to_tuple(const struct sock *sk, struct conn_tup
 	const struct sock_common *skc = &sk->__sk_common;
 	__u16 protocol = sk->sk_protocol;
 
-	/* Every byte of a hash key counts, including padding and unused address words. */
 	__builtin_memset(t, 0, sizeof(*t));
 
 	/* MPTCP (262) doesn't fit in a __u8, and its packets are TCP on the wire. */
@@ -122,6 +121,25 @@ int BPF_PROG(trace_sk_alloc_exit, struct net *net, int family, gfp_t priority,
 
     __u64 cookie = bpf_get_socket_cookie(sk);
     return 0;
+}
+
+/* 
+ * syncying the socket cookie with connection tuple for the incoming tcp connections
+ */
+SEC("fexit/inet_csk_accept")
+int BPF_PROG(trace_accept, struct sock *sk, struct proto_accept_arg *arg, struct sock *ret) {
+
+	struct conn_tuple key;
+	__u64 cookie;
+
+	if (!ret || !sock_to_tuple(ret, &key)) {
+		return 0;
+	}
+
+	/* The new connection's cookie; sk is the listening socket. */
+	cookie = bpf_get_socket_cookie(ret);
+	bpf_map_update_elem(&tuple_to_cookie, &key, &cookie, BPF_ANY);
+	return 0;
 }
 
 
