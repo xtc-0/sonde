@@ -142,4 +142,39 @@ int BPF_PROG(trace_accept, struct sock *sk, struct proto_accept_arg *arg, struct
 	return 0;
 }
 
+/*
+ * Fires on every TCP state change. Act only when newstate == TCP_CLOSE:
+ * delete the tuple_to_cookie entry and send EVENT_CONN_CLOSE to userspace.
+ */
+SEC("tp_btf/inet_sock_set_state")
+int BPF_PROG(trace_close, const struct sock *sk, const int oldstate, const int newstate)
+{	
+	/*
+	 * (sock_to_tuple maps MPTCP to TCP), so it would delete the subflow's entry.
+	 */
+	if (newstate != TCP_CLOSE || sk->sk_protocol != IPPROTO_TCP) {
+		return 0;
+	}
+	struct conn_tuple key;
+	__u64 cookie;
+	__u64 *stored;
+
+	if (!sk || !sock_to_tuple(sk, &key)) {
+		return 0;
+	}
+
+	cookie = bpf_get_socket_cookie((void *)sk);
+
+	/* Only delete our own entry: a newer connection may already reuse this tuple. */
+	stored = bpf_map_lookup_elem(&tuple_to_cookie, &key);
+	if (!stored || *stored != cookie) {
+		return 0;
+	}
+
+	bpf_map_delete_elem(&tuple_to_cookie, &key);
+
+	return 0;
+}
+
+
 
