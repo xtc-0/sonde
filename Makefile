@@ -9,14 +9,25 @@ SKEL = $(SKEL_DIR)/network.skel.h
 
 SRCS = main/main.c handlers/packet_dump.c
 
+# Rust: one crate (Cargo.toml) built as a static library and linked in like a
+# C library. RUST_LIBS are the system libraries the Rust standard library
+# needs (from `cargo rustc -- --print native-static-libs`).
+RUST_SRCS = Cargo.toml $(wildcard handlers/*.rs)
+RUST_TARGET_DIR = build/rust
+RUST_LIB = $(RUST_TARGET_DIR)/release/libhandlers.a
+RUST_LIBS = -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+
 CFLAGS = -g -O2 -Wall -I$(SKEL_DIR) -I. -Ibpf -Ishared
 LIBS = -lbpf -lelf -lz
 
 .PHONY: all
 all: $(APP)
 
-$(APP): $(SKEL) $(SRCS)
-	$(CC) $(CFLAGS) $(SRCS) $(LIBS) -o $(APP)
+$(RUST_LIB): $(RUST_SRCS)
+	cargo build --release --target-dir $(RUST_TARGET_DIR)
+
+$(APP): $(SKEL) $(SRCS) $(RUST_LIB)
+	$(CC) $(CFLAGS) $(SRCS) $(RUST_LIB) $(LIBS) $(RUST_LIBS) -o $(APP)
 
 vmlinux:
 	bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
@@ -39,4 +50,4 @@ run: $(APP)
 
 .PHONY: clean
 clean:
-	rm -rf $(APP) $(BPF_OBJ) $(SKEL_DIR) bpf/vmlinux.h
+	rm -rf $(APP) $(BPF_OBJ) $(SKEL_DIR) bpf/vmlinux.h $(RUST_TARGET_DIR)
