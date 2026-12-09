@@ -1,12 +1,15 @@
-# All Rust code of the app lives in this one crate, built as a static library
-# that the Makefile links into the C program. Keep it to one crate: two Rust
-# static libraries in one binary would each carry their own copy of the Rust
-# standard library, and the link fails with duplicate symbols.
 [package]
-name = "handlers"
+name = "behavioral-analysis-app"
 version = "0.1.0"
 edition = "2024"
 
-[lib]
-path = "handlers/tls_plaintext_dump.rs"
-crate-type = ["staticlib"]      # produces libhandlers.a
+[dependencies]
+anyhow = "1"
+libbpf-rs = "0.27"
+libc = "0.2"
+
+# Used by build.rs: compile the BPF C programs, link them, generate the skeleton.
+[build-dependencies]
+anyhow = "1"
+libbpf-cargo = "0.27"
+libbpf-rs = "0.27"

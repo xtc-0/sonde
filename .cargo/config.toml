@@ -1,0 +1,4 @@
+# Loading BPF programs needs root: `cargo run -- wlp5s0` runs the built binary
+# through sudo. This also applies to `cargo test`.
+[target.'cfg(target_os = "linux")']
+runner = "sudo"

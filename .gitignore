@@ -1,4 +1,1 @@
-# Cargo build output (thousands of files): the Makefile's target dir, and the
-# default one a plain `cargo build` creates
-/build/rust/
-/target/
+/target
