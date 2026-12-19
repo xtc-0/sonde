@@ -43,12 +43,17 @@
 
 struct packet {
 	__u8 direction;
-	__u8 pad[3];
+	__u8 has_seq;	/* 1 when seq is set: an egress TCP packet */
+	__u8 pad[2];
 	__u32 length;
 	/* bpf_get_socket_cookie() of the sending socket: the same value the TLS
 	 * events carry. Egress only; 0 at ingress, where the kernel has not
 	 * looked the socket up yet, and for packets with no local socket. */
 	__u64 cookie;
+	/* Sequence number from the TCP header, host byte order: matches the TLS
+	 * events' seq. Egress only. 0 is a valid sequence number, so check
+	 * has_seq, not seq. */
+	__u32 seq;
 	__u8 data[MAX_PACKET_LEN];
 };
 

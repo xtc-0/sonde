@@ -13,6 +13,46 @@ struct {
  * generates its Rust version: types::packet. */
 struct packet *packet_btf_anchor;
 
+/*
+ * Reads the sequence number from the packet's TCP header, in host byte order.
+ * Returns false when the packet is not TCP over IPv4 or IPv6. IPv6 extension
+ * headers are not followed: a packet with any is skipped.
+ */
+static __always_inline bool tcp_seq(struct __sk_buff *ctx, __u32 *seq)
+{
+    void *data_end = (void *)(__u64)ctx->data_end;
+    void *data = (void *)(__u64)ctx->data;
+    struct ethhdr *eth = data;
+    struct tcphdr *tcp;
+
+    if ((void *)(eth + 1) > data_end) {
+        return false;
+    }
+
+    if (eth->h_proto == bpf_htons(ETH_P_IP)) {
+        struct iphdr *ip = (void *)(eth + 1);
+        if ((void *)(ip + 1) > data_end || ip->protocol != IPPROTO_TCP || ip->ihl < 5) {
+            return false;
+        }
+        /* ihl counts 32-bit words: the IPv4 header can carry options. */
+        tcp = (void *)ip + ip->ihl * 4;
+    } else if (eth->h_proto == bpf_htons(ETH_P_IPV6)) {
+        struct ipv6hdr *ip6 = (void *)(eth + 1);
+        if ((void *)(ip6 + 1) > data_end || ip6->nexthdr != IPPROTO_TCP) {
+            return false;
+        }
+        tcp = (void *)(ip6 + 1);
+    } else {
+        return false;
+    }
+
+    if ((void *)(tcp + 1) > data_end) {
+        return false;
+    }
+    *seq = bpf_ntohl(tcp->seq);
+    return true;
+}
+
 static __always_inline int trace_tc(struct __sk_buff *ctx, __u8 direction) {
     void *data_end = (void *)(__u64)ctx->data_end;
     void *data = (void *)(__u64) ctx->data;
@@ -43,8 +83,14 @@ static __always_inline int trace_tc(struct __sk_buff *ctx, __u8 direction) {
     
     packet->length = copy_len;
     packet->direction = direction;
-    /* Reserved memory is not zeroed, so set the cookie in both directions. */
-    packet->cookie = direction == PACKET_DIR_EGRESS ? bpf_get_socket_cookie(ctx) : 0;
+    /* Reserved memory is not zeroed, so set these in both directions. */
+    packet->cookie = 0;
+    packet->seq = 0;
+    packet->has_seq = 0;
+    if (direction == PACKET_DIR_EGRESS) {
+        packet->cookie = bpf_get_socket_cookie(ctx);
+        packet->has_seq = tcp_seq(ctx, &packet->seq);
+    }
     if (bpf_skb_load_bytes(ctx, 0, packet->data, copy_len) < 0) {
         bpf_ringbuf_discard(packet, 0);
         return TC_ACT_OK;
