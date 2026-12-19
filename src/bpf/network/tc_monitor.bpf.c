@@ -5,7 +5,8 @@
 #include "events_net.h"
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 256 * 1024); /* 256 KB buffer */
+    /* 4 MB: about 2,700 packets of 1,552 bytes. Must be a power of two. */
+    __uint(max_entries, 4 * 1024 * 1024);
 } rb SEC(".maps");
 
 /* Never used. It puts struct packet, the record sent through rb, into the
