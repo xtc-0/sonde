@@ -41,9 +41,13 @@ struct tls_call {
  * pid_tgid -> the TLS call that thread is inside right now. Required in the
  * kernel: tcp_sendmsg/tcp_recvmsg must know immediately whether the current
  * thread is inside a TLS call.
+ *
+ * LRU: the uretprobe deletes each entry, but never runs if the thread dies
+ * inside the call. Those entries would stay forever and could fill the map;
+ * LRU evicts the oldest when it is full.
  */
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, MAX_TLS_INFLIGHT);
     __type(key, __u64);
     __type(value, struct tls_call);
