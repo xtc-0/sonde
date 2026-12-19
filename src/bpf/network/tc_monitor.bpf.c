@@ -8,6 +8,11 @@ struct {
     __uint(max_entries, 256 * 1024); /* 256 KB buffer */
 } rb SEC(".maps");
 
+/* Never used. It puts struct packet, the record sent through rb, into the
+ * object's BTF (a local variable's type does not get there), so the skeleton
+ * generates its Rust version: types::packet. */
+struct packet *packet_btf_anchor;
+
 static __always_inline int trace_tc(struct __sk_buff *ctx, __u8 direction) {
     void *data_end = (void *)(__u64)ctx->data_end;
     void *data = (void *)(__u64) ctx->data;

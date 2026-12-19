@@ -2,18 +2,14 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
+use std::{mem, ptr};
 
-// From src/bpf/events/events_net.h.
+use crate::network::types;
+
+// From src/bpf/events/events_net.h: macros are not in BTF, so the skeleton
+// does not carry them.
 const PACKET_DIR_INGRESS: u8 = 0;
 const PACKET_DIR_EGRESS: u8 = 1;
-const MAX_PACKET_LEN: usize = 1522;
-
-/// struct packet { __u8 direction; __u8 pad[3]; __u32 length; __u8 data[MAX_PACKET_LEN]; }
-/// The type isn't in the object's BTF (only BPF-internal code uses it), so the
-/// skeleton has no Rust version of it; read the fields at their C offsets.
-const DIRECTION_OFFSET: usize = 0;
-const LENGTH_OFFSET: usize = 4;
-const DATA_OFFSET: usize = 8;
 
 fn hex_dump(out: &mut String, buf: &[u8]) {
     for (row, chunk) in buf.chunks(16).enumerate() {
@@ -48,17 +44,17 @@ fn hex_dump(out: &mut String, buf: &[u8]) {
 
 /// Ring buffer callback for `struct packet` events.
 pub fn handle_packet(data: &[u8]) -> i32 {
-    // Undersized event: not even the header is there.
-    if data.len() < DATA_OFFSET {
+    // The BPF side always reserves a whole struct packet.
+    if data.len() < mem::size_of::<types::packet>() {
         eprintln!("[ERROR] Corrupt event size: {} bytes", data.len());
         return 0;
     }
 
-    let direction = data[DIRECTION_OFFSET];
-    let length = u32::from_ne_bytes(data[LENGTH_OFFSET..DATA_OFFSET].try_into().unwrap());
-    let payload = &data[DATA_OFFSET..];
+    // SAFETY: `data` holds at least one packet's bytes, read_unaligned needs no
+    // alignment, and every field is an integer, so any bytes make a valid packet.
+    let packet = unsafe { ptr::read_unaligned(data.as_ptr().cast::<types::packet>()) };
 
-    let dir_str = match direction {
+    let dir_str = match packet.direction {
         PACKET_DIR_INGRESS => "IN  (Ingress)",
         PACKET_DIR_EGRESS => "OUT (Egress)",
         _ => "UNKNOWN",
@@ -69,12 +65,12 @@ pub fn handle_packet(data: &[u8]) -> i32 {
     let mut out = String::new();
     out.push_str("\n================ [ PACKET EVENT ] ================\n");
     let _ = writeln!(out, "Direction : {dir_str}");
-    let _ = writeln!(out, "Length    : {length} bytes");
+    let _ = writeln!(out, "Length    : {} bytes", packet.length);
     out.push_str("Payload Dump:\n");
 
     // Clamp to the bytes actually captured.
-    let dump_len = (length as usize).min(MAX_PACKET_LEN).min(payload.len());
-    hex_dump(&mut out, &payload[..dump_len]);
+    let dump_len = (packet.length as usize).min(packet.data.len());
+    hex_dump(&mut out, &packet.data[..dump_len]);
 
     out.push_str("==================================================\n");
     let _ = io::stdout().lock().write_all(out.as_bytes());
