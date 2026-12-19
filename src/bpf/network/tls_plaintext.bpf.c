@@ -2,7 +2,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_tracing.h>
-#include "events/events_net.h"
+#include "events_net.h"
 #include "conn_types.h"
 #include "conn_maps.h"
 
