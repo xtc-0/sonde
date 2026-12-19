@@ -6,8 +6,9 @@
 // Flow for one SSL_write (SSL_read is the same with tcp_recvmsg):
 //
 //   uprobe SSL_write entry   tls_scratch[pid_tgid] = { ssl, buf, len, cookie = 0 }
-//   fentry tcp_sendmsg(sk)   if tls_scratch[pid_tgid] exists:
+//   fentry tcp_sendmsg(sk)   if tls_scratch[pid_tgid] exists, first call only:
 //                                .cookie = bpf_get_socket_cookie(sk)
+//                                .seq    = tcp_sk(sk)->write_seq
 //   uretprobe SSL_write      read ret bytes from .buf -> EVENT_TLS_DATA on events
 //                            delete tls_scratch[pid_tgid]
 //
@@ -29,9 +30,11 @@ struct tls_call {
     __u64 buf;                  /* caller's plaintext buffer         */
     __u64 cookie;               /* set by tcp_sendmsg/tcp_recvmsg; 0 = not seen */
     __u32 len;                  /* length the caller asked for       */
+    __u32 seq;                  /* TCP sequence number of the first byte the
+                                   call sends; set together with .cookie */
     __u8  op;                   /* enum tls_op                       */
     __u8  lib;                  /* enum tls_lib                      */
-    __u8  _pad[2];
+    __u8  _pad[6];
 };
 
 /*

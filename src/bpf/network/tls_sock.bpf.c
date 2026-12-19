@@ -21,8 +21,22 @@ int BPF_PROG(on_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
      * The map value is updated in place through the pointer, no
      * bpf_map_update_elem needed. Only this thread uses this key, so there is
      * no race. A large SSL_write can call tcp_sendmsg several times, always on
-     * the same socket, so overwriting is harmless.
+     * the same socket: only the first call records anything, so .seq is where
+     * the call's first byte goes, not where its last chunk starts.
      */
+    if (t_c->cookie) {
+        return 0;
+    }
+
+    /*
+     * write_seq is the sequence number the next byte queued on this socket
+     * gets. A C cast to struct tcp_sock is not enough for the verifier: the
+     * helper checks that sk really is one.
+     */
+    struct tcp_sock *tp = bpf_skc_to_tcp_sock(sk);
+    if (tp) {
+        t_c->seq = tp->write_seq;
+    }
     t_c->cookie = bpf_get_socket_cookie(sk);
     return 0;
 }

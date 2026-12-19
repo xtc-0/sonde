@@ -106,9 +106,12 @@ struct tls_event {
     __u32 tid;
     __u32 data_len;             /* bytes stored in data[]                   */
     __u32 total_len;            /* bytes the call returned; > data_len when truncated */
+    __u32 seq;                  /* TCP sequence number of the first byte the call
+                                   sent: this cookie's packets from seq on carry
+                                   its ciphertext */
     __u8  op;                   /* enum tls_op  */
     __u8  lib;                  /* enum tls_lib */
-    __u8  _pad[6];
+    __u8  _pad[2];
     char  comm[16];
     __u8  data[TLS_MAX_DATA];
 };                              /* 72 + TLS_MAX_DATA bytes */

@@ -96,6 +96,7 @@ int BPF_UPROBE(uprobe_pr_write_entry, void *fd, const void *buf, int amount) {
         .buf    = (__u64)buf,
         .cookie = 0,
         .len    = (__u32)amount,
+        .seq    = 0,
         .op     = TLS_OP_WRITE,
         .lib    = TLS_LIB_NSS,
     };
@@ -142,6 +143,7 @@ int BPF_URETPROBE(uprobe_pr_write_exit, int ret)
     e->tgid             = pid_tgid >> 32;
     e->tid              = (__u32)pid_tgid;
     e->total_len        = ret;
+    e->seq              = call->seq;
     e->op               = call->op;
     e->lib              = call->lib;
     __builtin_memset(e->_pad, 0, sizeof(e->_pad));
