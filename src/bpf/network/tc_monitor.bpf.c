@@ -43,6 +43,8 @@ static __always_inline int trace_tc(struct __sk_buff *ctx, __u8 direction) {
     
     packet->length = copy_len;
     packet->direction = direction;
+    /* Reserved memory is not zeroed, so set the cookie in both directions. */
+    packet->cookie = direction == PACKET_DIR_EGRESS ? bpf_get_socket_cookie(ctx) : 0;
     if (bpf_skb_load_bytes(ctx, 0, packet->data, copy_len) < 0) {
         bpf_ringbuf_discard(packet, 0);
         return TC_ACT_OK;

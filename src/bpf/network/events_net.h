@@ -45,6 +45,10 @@ struct packet {
 	__u8 direction;
 	__u8 pad[3];
 	__u32 length;
+	/* bpf_get_socket_cookie() of the sending socket: the same value the TLS
+	 * events carry. Egress only; 0 at ingress, where the kernel has not
+	 * looked the socket up yet, and for packets with no local socket. */
+	__u64 cookie;
 	__u8 data[MAX_PACKET_LEN];
 };
 
