@@ -15,12 +15,6 @@
 #define PRFILEPRIVATE_MD_OSFD_OFFSET 0x1c // Offset of md.osfd inside PRFilePrivate
 
 
-struct {
-    __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 1024 * 1024);
-} rb SEC(".maps");
-
-
 char LICENSE[] SEC("license") = "GPL";
 
 
