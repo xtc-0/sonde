@@ -83,6 +83,7 @@ static __always_inline int trace_tc(struct __sk_buff *ctx, __u8 direction) {
     
     packet->length = copy_len;
     packet->direction = direction;
+    packet->timestamp_ns = bpf_ktime_get_ns();
     /* Reserved memory is not zeroed, so set these in both directions. */
     packet->cookie = 0;
     packet->seq = 0;

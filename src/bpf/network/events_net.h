@@ -50,6 +50,9 @@ struct packet {
 	 * events carry. Egress only; 0 at ingress, where the kernel has not
 	 * looked the socket up yet, and for packets with no local socket. */
 	__u64 cookie;
+	/* bpf_ktime_get_ns() when TC saw the packet: the same clock as the TLS
+	 * events' hdr.timestamp_ns (time since boot, not wall-clock time). */
+	__u64 timestamp_ns;
 	/* Sequence number from the TCP header, host byte order: matches the TLS
 	 * events' seq. Egress only. 0 is a valid sequence number, so check
 	 * has_seq, not seq. */
