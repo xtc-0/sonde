@@ -1,60 +1,64 @@
-//! Builds the BPF programs and generates their Rust skeleton.
+//! Build script: Cargo compiles and runs it before compiling the crate.
 //!
-//! Each source in BPF_SOURCES is compiled to its own object, the objects are
-//! linked into one (what `bpftool gen object` does), and the skeleton is
-//! generated from that object: `network.skel.rs` in OUT_DIR, included by
-//! src/main.rs. The skeleton is named after the linked object (network.bpf.o),
-//! so its types are NetworkSkelBuilder, NetworkSkel and so on.
+//! It talks to Cargo by printing `cargo::` lines to stdout. Files it generates
+//! belong in OUT_DIR (env::var("OUT_DIR")), never in src/.
 
-use std::env;
-use std::path::{Path, PathBuf};
-
-use anyhow::{Context, Result};
-use libbpf_cargo::SkeletonBuilder;
+use std::{env, fs};
+use std::path::{PathBuf, Path};
 use libbpf_rs::Linker;
+use libbpf_cargo::SkeletonBuilder;
 
-/// Include root of the BPF code: "vmlinux.h", "events/events_net.h".
 const BPF_DIR: &str = "src/bpf";
 
-/// Programs linked into the skeleton, relative to BPF_DIR. Maps shared
-/// between files are declared `__attribute__((weak))` in a header; across this
-/// list, every strong map definition and the LICENSE section must appear once.
-const BPF_SOURCES: &[&str] = &["network/tc_monitor.bpf.c"];
+const BPF_GROUPS: &[&str] = &["network", "process"];
 
-fn main() -> Result<()> {
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").context("OUT_DIR not set")?);
+// const CLANG_ARGS: &[&str] = &["-I", BPF_DIR, "-Wall"];
+const CLANG_ARGS: [&str; 3] = ["-I", BPF_DIR, "-Wall"];
 
-    let mut objs = Vec::with_capacity(BPF_SOURCES.len());
-    for src in BPF_SOURCES {
-        let src = Path::new(BPF_DIR).join(src);
-        let name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("bad source name")?;
-        let obj = out_dir.join(name.replace(".bpf.c", ".bpf.o"));
+const NETWORK_OBJ: &str = "network.bpf.o";
 
-        // Adds -g -O2 -target bpf -D__TARGET_ARCH_<arch> and the libbpf headers.
+const NETWORK_SKEL: &str = "network.skel.rs";
+
+fn bpf_sources(group: &str) -> Vec<PathBuf> {
+    let dir = Path::new(BPF_DIR).join(group);
+    let mut sources: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().ends_with(".bpf.c"))
+        .collect();
+    sources.sort(); // read_dir lists files in no fixed order
+    sources
+}
+
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let network_obj  = out_dir.join(NETWORK_OBJ);
+    let network_skel = out_dir.join(NETWORK_SKEL);
+
+    let srcs = bpf_sources(BPF_GROUPS[0]);
+    let objs: Vec<PathBuf> = srcs.iter().map(
+        |src| out_dir.join(src.file_name().unwrap().to_string_lossy().replace(".bpf.c", ".bpf.o"))
+    ).collect();
+
+
+    for (src, obj) in srcs.iter().zip(&objs) {
         SkeletonBuilder::new()
-            .source(&src)
-            .obj(&obj)
-            .clang_args(["-I", BPF_DIR, "-Wall"])
+            .source(src)
+            .obj(obj)
+            .clang_args(CLANG_ARGS)
             .build()?;
-        objs.push(obj);
     }
 
-    let linked = out_dir.join("network.bpf.o");
-    let mut linker = Linker::new(&linked)?;
-    for obj in &objs {
-        linker.add_file(obj)?;
-    }
-    linker.link().context("failed to link the BPF objects")?;
 
-    SkeletonBuilder::new()
-        .obj(&linked)
-        .generate(out_dir.join("network.skel.rs"))?;
+    let mut linker = Linker::new(&network_obj)?;
+    for obj in &objs { linker.add_file(obj)?; }
+    linker.link()?;
 
-    // A directory is scanned recursively: any change to a source or header
-    // under src/bpf rebuilds the BPF side.
-    println!("cargo:rerun-if-changed={BPF_DIR}");
+    SkeletonBuilder::new().obj(&network_obj).generate(&network_skel)?;
+
+    // Run again only when these files change. Without any rerun-if-changed
+    // line, Cargo reruns it whenever any file in the package changes.
+    println!("cargo::rerun-if-changed={BPF_DIR}");
     Ok(())
 }
