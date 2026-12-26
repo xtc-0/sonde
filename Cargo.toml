@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1"
 libbpf-rs = "0.27"
 libc = "0.2"
+plain = "0.2"
 
 [build-dependencies]
 anyhow = "1"
