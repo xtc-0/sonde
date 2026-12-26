@@ -83,13 +83,15 @@ static __always_inline int extract_prfdesc_osfd(void *fd) {
 // }
 
 /*
- * Entry of a TLS call (PR_Write or PR_Read): only note where the data is.
+ * Entry of a TLS read or write call: only note where the data is. fd is the
+ * library's connection object: PRFileDesc*, SSL* or gnutls_session_t.
  * The uretprobe copies it into a tls_data_event_t once the call has returned:
  * by then on_tcp_sendmsg (writes) or on_tcp_recvmsg (reads) has filled in
  * .conn_id and .seq, and the return value says how many bytes were really
  * written or read.
  */
-static __always_inline int tls_call_enter(void *fd, const void *buf, int amount, __u8 op)
+static __always_inline int tls_call_enter(void *fd, const void *buf, int amount,
+                                          __u8 op, __u8 lib)
 {
     if (amount <= 0 || !buf || !fd) {
         return 0;
@@ -103,7 +105,7 @@ static __always_inline int tls_call_enter(void *fd, const void *buf, int amount,
         .tgid = pid_tgid >> 32,
         .tid  = (__u32)pid_tgid,
         .op   = op,
-        .lib  = TLS_LIB_NSS,
+        .lib  = lib,
     };
 
     bpf_map_update_elem(&tls_scratch, &pid_tgid, &attr, BPF_ANY);
@@ -113,8 +115,8 @@ static __always_inline int tls_call_enter(void *fd, const void *buf, int amount,
 /*
  * Return of a TLS call: sends its plaintext as a tls_data_event_t, then ends
  * the call. buf holds the plaintext in both directions: for a write, it's
- * still the caller's (NSS encrypts into its own buffer); for a read, PR_Read
- * has just filled it with ret bytes.
+ * still the caller's (the library encrypts into its own buffer); for a read,
+ * the call has just filled it with ret bytes.
  */
 static __always_inline int tls_call_exit(int ret)
 {
@@ -130,8 +132,10 @@ static __always_inline int tls_call_exit(int ret)
     /*
      * PR_Write and PR_Read are NSPR's generic I/O: also used for files and
      * pipes. Only calls that reached a TCP socket (tcp_sendmsg or tcp_recvmsg
-     * set conn_id) are network traffic. ret <= 0 means no data: for a read
-     * 0 is end of stream, and -1 an error such as "would block".
+     * set conn_id) are network traffic. OpenSSL and GnuTLS calls can miss the
+     * socket too, when the program sends the ciphertext itself afterwards.
+     * ret <= 0 means no data: for a read 0 is end of stream, and a negative
+     * value an error such as "would block".
      */
     if (ret <= 0 || attr->conn_id.kind == CONN_KIND_UNKNOWN) {
         goto out;
@@ -177,7 +181,7 @@ out:
 SEC("uprobe/PR_Write")
 int BPF_UPROBE(uprobe_prwrite_traffic, void *fd, const void *buf, int amount)
 {
-    return tls_call_enter(fd, buf, amount, TLS_OP_WRITE);
+    return tls_call_enter(fd, buf, amount, TLS_OP_WRITE, TLS_LIB_NSS);
 }
 
 SEC("uretprobe/PR_Write")
@@ -199,11 +203,64 @@ int BPF_URETPROBE(uretprobe_prwrite_traffic, int ret)
 SEC("uprobe/PR_Read")
 int BPF_UPROBE(uprobe_prread_traffic, void *fd, void *buf, int amount)
 {
-    return tls_call_enter(fd, buf, amount, TLS_OP_READ);
+    return tls_call_enter(fd, buf, amount, TLS_OP_READ, TLS_LIB_NSS);
 }
 
 SEC("uretprobe/PR_Read")
 int BPF_URETPROBE(uretprobe_prread_traffic, int ret)
+{
+    return tls_call_exit(ret);
+}
+
+/* OpenSSL (libssl.so). SSL_write_ex and SSL_read_ex are not covered: they return
+ * 1 or 0, not a byte count. */
+SEC("uprobe/SSL_write")
+int BPF_UPROBE(uprobe_ssl_write, void *ssl, const void *buf, int num)
+{
+    return tls_call_enter(ssl, buf, num, TLS_OP_WRITE, TLS_LIB_OPENSSL);
+}
+
+SEC("uretprobe/SSL_write")
+int BPF_URETPROBE(uretprobe_ssl_write, int ret)
+{
+    return tls_call_exit(ret);
+}
+
+SEC("uprobe/SSL_read")
+int BPF_UPROBE(uprobe_ssl_read, void *ssl, void *buf, int num)
+{
+    return tls_call_enter(ssl, buf, num, TLS_OP_READ, TLS_LIB_OPENSSL);
+}
+
+SEC("uretprobe/SSL_read")
+int BPF_URETPROBE(uretprobe_ssl_read, int ret)
+{
+    return tls_call_exit(ret);
+}
+
+/* GnuTLS (libgnutls.so). Sizes are size_t and the return value ssize_t: real
+ * sizes fit in an int, and a negative error stays negative. Corked sends and
+ * retries with a NULL buffer are missed. */
+SEC("uprobe/gnutls_record_send")
+int BPF_UPROBE(uprobe_gnutls_send, void *session, const void *data, size_t size)
+{
+    return tls_call_enter(session, data, size, TLS_OP_WRITE, TLS_LIB_GNUTLS);
+}
+
+SEC("uretprobe/gnutls_record_send")
+int BPF_URETPROBE(uretprobe_gnutls_send, int ret)
+{
+    return tls_call_exit(ret);
+}
+
+SEC("uprobe/gnutls_record_recv")
+int BPF_UPROBE(uprobe_gnutls_recv, void *session, void *data, size_t size)
+{
+    return tls_call_enter(session, data, size, TLS_OP_READ, TLS_LIB_GNUTLS);
+}
+
+SEC("uretprobe/gnutls_record_recv")
+int BPF_URETPROBE(uretprobe_gnutls_recv, int ret)
 {
     return tls_call_exit(ret);
 }
