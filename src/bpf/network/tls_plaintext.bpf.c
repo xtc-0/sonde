@@ -17,6 +17,11 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+/* Never used. It puts struct tls_data_event_t, the record sent through events,
+ * into the object's BTF (a local variable's type does not get there), so the
+ * skeleton generates its Rust version: types::tls_data_event_t. */
+struct tls_data_event_t *tls_data_event_btf_anchor;
+
 
 static __always_inline int extract_prfdesc_osfd(void *fd) {
     if (!fd) 
@@ -77,93 +82,128 @@ static __always_inline int extract_prfdesc_osfd(void *fd) {
 //     return 0;
 // }
 
-SEC("uprobe/PR_Write")
-int BPF_UPROBE(uprobe_pr_write_entry, void *fd, const void *buf, int amount) {
+/*
+ * Entry of a TLS call (PR_Write or PR_Read): only note where the data is.
+ * The uretprobe copies it into a tls_data_event_t once the call has returned:
+ * by then on_tcp_sendmsg (writes) or on_tcp_recvmsg (reads) has filled in
+ * .conn_id and .seq, and the return value says how many bytes were really
+ * written or read.
+ */
+static __always_inline int tls_call_enter(void *fd, const void *buf, int amount, __u8 op)
+{
     if (amount <= 0 || !buf || !fd) {
         return 0;
     }
     __u64 pid_tgid = bpf_get_current_pid_tgid();
 
-    /*
-     * Only note where the data is. The uretprobe copies it into a tls_event,
-     * once PR_Write has returned and the cookie is known: by then
-     * on_tcp_sendmsg has filled in .cookie, and the return value says how
-     * many bytes were really written. buf still holds the plaintext then,
-     * because NSS encrypts into its own buffer.
-     */
-    struct tls_call call = {
-        .ssl    = (__u64)fd,
-        .buf    = (__u64)buf,
-        .cookie = 0,
-        .len    = (__u32)amount,
-        .seq    = 0,
-        .op     = TLS_OP_WRITE,
-        .lib    = TLS_LIB_NSS,
+    /* Fields not named here start at 0: conn_id.kind is CONN_KIND_UNKNOWN. */
+    struct tls_attr_t attr = {
+        .ssl  = (__u64)fd,
+        .buf  = (__u64)buf,
+        .tgid = pid_tgid >> 32,
+        .tid  = (__u32)pid_tgid,
+        .op   = op,
+        .lib  = TLS_LIB_NSS,
     };
 
-    bpf_map_update_elem(&tls_scratch, &pid_tgid, &call, BPF_ANY);
+    bpf_map_update_elem(&tls_scratch, &pid_tgid, &attr, BPF_ANY);
     return 0;
 }
 
-SEC("uretprobe/PR_Write")
-int BPF_URETPROBE(uprobe_pr_write_exit, int ret)
+/*
+ * Return of a TLS call: sends its plaintext as a tls_data_event_t, then ends
+ * the call. buf holds the plaintext in both directions: for a write, it's
+ * still the caller's (NSS encrypts into its own buffer); for a read, PR_Read
+ * has just filled it with ret bytes.
+ */
+static __always_inline int tls_call_exit(int ret)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
-    struct tls_call *call = bpf_map_lookup_elem(&tls_scratch, &pid_tgid);
-    struct tls_event *e;
+    struct tls_attr_t *attr = bpf_map_lookup_elem(&tls_scratch, &pid_tgid);
+    struct tls_data_event_t *tls_data_event;
     __u32 n;
 
-    if (!call) {
+    if (!attr) {
         return 0;
     }
 
     /*
-     * PR_Write is NSPR's generic write: it is also used for files and pipes.
-     * Only writes that reached a TCP socket (on_tcp_sendmsg set the cookie)
-     * are network traffic. Nothing written (ret <= 0) means nothing to report.
+     * PR_Write and PR_Read are NSPR's generic I/O: also used for files and
+     * pipes. Only calls that reached a TCP socket (tcp_sendmsg or tcp_recvmsg
+     * set conn_id) are network traffic. ret <= 0 means no data: for a read
+     * 0 is end of stream, and -1 an error such as "would block".
      */
-    if (ret <= 0 || !call->cookie) {
+    if (ret <= 0 || attr->conn_id.kind == CONN_KIND_UNKNOWN) {
         goto out;
     }
 
-    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-    if (!e) {
+    /* Complete the attributes with what's only known at return. */
+    attr->hdr.type         = EVENT_TLS_DATA;
+    attr->hdr.timestamp_ns = bpf_ktime_get_ns();
+    attr->total_len        = ret;
+    bpf_get_current_comm(attr->comm, sizeof(attr->comm));
+
+    tls_data_event = bpf_ringbuf_reserve(&events, sizeof(*tls_data_event), 0);
+    if (!tls_data_event) {
         goto out;   /* ring buffer full: event lost */
     }
 
     /*
-     * Reserved memory is not zeroed, so set every field before data[]
-     * explicitly. data[] itself is only valid up to data_len.
+     * Reserved memory is not zeroed. Copying the attributes sets every byte
+     * before data[]: the uprobe zeroed the fields it didn't name. data[] is
+     * only valid up to data_len.
      */
-    e->hdr.type         = EVENT_TLS_DATA;
-    e->hdr._pad         = 0;
-    e->hdr.timestamp_ns = bpf_ktime_get_ns();
-    e->cookie           = call->cookie;
-    e->ssl              = call->ssl;
-    e->tgid             = pid_tgid >> 32;
-    e->tid              = (__u32)pid_tgid;
-    e->total_len        = ret;
-    e->seq              = call->seq;
-    e->op               = call->op;
-    e->lib              = call->lib;
-    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
-    bpf_get_current_comm(e->comm, sizeof(e->comm));
+    tls_data_event->attr = *attr;
 
     n = ret;
     if (n > TLS_MAX_DATA) {
         n = TLS_MAX_DATA;
     }
     /* Fails if the page isn't resident (BPF can't take a page fault); report 0 bytes then. */
-    if (bpf_probe_read_user(e->data, n, (const void *)call->buf) == 0) {
-        e->data_len = n;
+    if (bpf_probe_read_user(tls_data_event->data, n, (const void *)attr->buf) == 0) {
+        tls_data_event->attr.data_len = n;
     } else {
-        e->data_len = 0;
+        tls_data_event->attr.data_len = 0;
     }
 
-    bpf_ringbuf_submit(e, 0);
+    bpf_ringbuf_submit(tls_data_event, 0);
 
 out:
     /* Always: the call is over, whatever happened. */
     bpf_map_delete_elem(&tls_scratch, &pid_tgid);
     return 0;
+}
+
+SEC("uprobe/PR_Write")
+int BPF_UPROBE(uprobe_prwrite_traffic, void *fd, const void *buf, int amount)
+{
+    return tls_call_enter(fd, buf, amount, TLS_OP_WRITE);
+}
+
+SEC("uretprobe/PR_Write")
+int BPF_URETPROBE(uretprobe_prwrite_traffic, int ret)
+{
+    return tls_call_exit(ret);
+}
+
+/*
+ * fd: A pointer to a PRFileDesc object for the file or socket.
+ * buf: A pointer to a buffer to hold the data read in. On output, the buffer contains the data.
+ * amount: The size of buf (in bytes).
+ *
+ * Returns
+ *   A positive number indicates the number of bytes actually read in.
+ *   The value 0 means end of file is reached or the network connection is closed.
+ *   The value -1 indicates a failure. To get the reason for the failure, call PR_GetError.
+ */
+SEC("uprobe/PR_Read")
+int BPF_UPROBE(uprobe_prread_traffic, void *fd, void *buf, int amount)
+{
+    return tls_call_enter(fd, buf, amount, TLS_OP_READ);
+}
+
+SEC("uretprobe/PR_Read")
+int BPF_URETPROBE(uretprobe_prread_traffic, int ret)
+{
+    return tls_call_exit(ret);
 }
