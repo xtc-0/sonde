@@ -3,13 +3,17 @@
 // Only the state a BPF program needs while it runs lives here. Everything
 // else is sent through the events ring buffer and joined in userspace.
 //
-// Flow for one SSL_write (SSL_read is the same with tcp_recvmsg):
+// Flow for one PR_Write (PR_Read is the same with tcp_recvmsg):
 //
-//   uprobe SSL_write entry   tls_scratch[pid_tgid] = { ssl, buf, len, cookie = 0 }
+//   uprobe PR_Write entry    tls_scratch[pid_tgid] = tls_attr_t { ssl, buf, tgid,
+//                                tid, op, lib }, the rest 0 (conn_id UNKNOWN)
 //   fentry tcp_sendmsg(sk)   if tls_scratch[pid_tgid] exists, first call only:
-//                                .cookie = bpf_get_socket_cookie(sk)
-//                                .seq    = tcp_sk(sk)->write_seq
-//   uretprobe SSL_write      read ret bytes from .buf -> EVENT_TLS_DATA on events
+//                                .conn_id = { TCP_COOKIE, tgid, cookie, tuple }
+//                                .seq     = tcp_sk(sk)->write_seq
+//                            (reads: tcp_recvmsg, .seq = tcp_sk(sk)->copied_seq)
+//   uretprobe PR_Write       complete the attributes (hdr, total_len, comm),
+//                            copy them into a reserved tls_data_event_t, read
+//                            ret bytes from .buf into its data -> events
 //                            delete tls_scratch[pid_tgid]
 //
 // Read the buffer at return for writes too: the caller's buffer still holds
@@ -24,21 +28,9 @@
 #define MAX_CONNS        65536
 #define MAX_TLS_INFLIGHT 10240  /* threads inside a TLS call at the same time */
 
-/* Lives only for the duration of one SSL_read/SSL_write call. */
-struct tls_call {
-    __u64 ssl;                  /* SSL* / PRFileDesc* (user address) */
-    __u64 buf;                  /* caller's plaintext buffer         */
-    __u64 cookie;               /* set by tcp_sendmsg/tcp_recvmsg; 0 = not seen */
-    __u32 len;                  /* length the caller asked for       */
-    __u32 seq;                  /* TCP sequence number of the first byte the
-                                   call sends; set together with .cookie */
-    __u8  op;                   /* enum tls_op                       */
-    __u8  lib;                  /* enum tls_lib                      */
-    __u8  _pad[6];
-};
-
 /*
- * pid_tgid -> the TLS call that thread is inside right now. Required in the
+ * pid_tgid -> the attributes of the TLS call that thread is inside right now
+ * (struct tls_attr_t, 168 bytes; the data never goes through here). Required in the
  * kernel: tcp_sendmsg/tcp_recvmsg must know immediately whether the current
  * thread is inside a TLS call.
  *
@@ -50,12 +42,12 @@ struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, MAX_TLS_INFLIGHT);
     __type(key, __u64);
-    __type(value, struct tls_call);
+    __type(value, struct tls_attr_t);
 } tls_scratch SEC(".maps") __attribute__((weak));
 
 /*
- * local/remote tuple -> cookie. Optional: only needed if the TC programs
- * filter or tag packets in the kernel (skb->sk is not set yet at ingress).
+ * local/remote tuple -> cookie. TC ingress (tc_monitor.bpf.c) looks packets
+ * up here to tag them with their cookie: skb->sk is not set yet at ingress.
  * Add at connect/accept, delete at close (read the tuple from sk there).
  */
 struct {
@@ -70,5 +62,17 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 16 * 1024 * 1024);
 } events SEC(".maps") __attribute__((weak));
+
+/*
+ * Never used. The structs store these enums in __u8/__u32 fields, so nothing
+ * else puts them into the object's BTF; with these the skeleton generates
+ * types::packet_dir, types::event_type, ... and Rust needs no copy of the
+ * values. Weak, like the maps: every .bpf.c that includes this file defines
+ * them, and the linker keeps one.
+ */
+enum packet_dir  packet_dir_btf_anchor __weak;
+enum event_type  event_type_btf_anchor __weak;
+enum tls_op      tls_op_btf_anchor     __weak;
+enum conn_kind_t conn_kind_btf_anchor  __weak;
 
 #endif // CONN_MAPS_H
