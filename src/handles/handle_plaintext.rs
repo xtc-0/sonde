@@ -47,6 +47,7 @@ impl Hash for types::four_tuple_t {
 /// starts past it has arrived, so that none of the event's packets are still
 /// on their way.
 fn take_traffic_data(dir: &mut Direction, end: u32) -> Vec<types::tc_data_event_t> {
+    
     todo!()
 }
 
@@ -63,10 +64,16 @@ struct Direction {
     tls_data_events: VecDeque<types::tls_data_event_t>,
 }
 
+/// Most packets one direction keeps waiting for a match, about 1.6 MB. TC
+/// captures every TCP connection, and those without a probed TLS library never
+/// get a match: without a limit their packets would pile up.
+const MAX_QUEUED_PACKETS: usize = 1000;
+
 impl Direction {
     /// Puts `packet` in the packet queue at its place in sequence order. Drops
     /// it if a queued packet with the same seq already has all its bytes (a
-    /// retransmit).
+    /// retransmit). When the queue is over `MAX_QUEUED_PACKETS`, the oldest packet
+    /// (lowest seq) is dropped.
     fn insert_packet(&mut self, packet: types::tc_data_event_t) {
         let queue = &mut self.tc_data_events;
         // Packets nearly always arrive in order, so search from the back.
@@ -81,6 +88,9 @@ impl Direction {
             return;
         }
         queue.insert(at, packet);
+        if queue.len() > MAX_QUEUED_PACKETS {
+            queue.pop_front();
+        }
     }
 }
 
