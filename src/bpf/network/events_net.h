@@ -20,10 +20,6 @@
 
 #define TC_ACT_OK 0
 
-#define PACKET_DIR_INGRESS 0
-#define PACKET_DIR_EGRESS 1
-
-#define MAX_PACKET_LEN 1522 /* 14 (Ethernet) + 8 (QinQ VLANs) + 1500 (IP MTU) */
 #define MAX_INET_PAYLOAD_LEN 1024
 
 
@@ -40,25 +36,6 @@
 //     __uint(max_entries, 256 * 1024); /* 256 KB buffer */
 // } rb SEC(".maps");
 
-
-struct packet {
-	__u8 direction;
-	__u8 has_seq;	/* 1 when seq is set: an egress TCP packet */
-	__u8 pad[2];
-	__u32 length;
-	/* bpf_get_socket_cookie() of the sending socket: the same value the TLS
-	 * events carry. Egress only; 0 at ingress, where the kernel has not
-	 * looked the socket up yet, and for packets with no local socket. */
-	__u64 cookie;
-	/* bpf_ktime_get_ns() when TC saw the packet: the same clock as the TLS
-	 * events' hdr.timestamp_ns (time since boot, not wall-clock time). */
-	__u64 timestamp_ns;
-	/* Sequence number from the TCP header, host byte order: matches the TLS
-	 * events' seq. Egress only. 0 is a valid sequence number, so check
-	 * has_seq, not seq. */
-	__u32 seq;
-	__u8 data[MAX_PACKET_LEN];
-};
 
 struct ether_packet {
 };
@@ -80,3 +57,24 @@ struct network_data {
 };
 
 #endif // __EVENT_NET_H_
+
+
+
+/*
+struct socket_data_event_t {
+  struct attr_t {
+    uint64_t timestamp_ns;
+    struct conn_id_t conn_id;          // <-- the join: ties this data to a connection
+    enum traffic_protocol_t protocol;
+    enum endpoint_role_t role;
+    enum traffic_direction_t direction; // ingress / egress
+    bool ssl;                           // true = plaintext from uprobe; false = syscall bytes
+    enum ssl_source_t ssl_source;
+    enum source_function_t source_fn;   // which syscall/func produced it (SSL_write, write, ...)
+    uint64_t pos;                       // byte offset within the connection stream (per direction)
+    uint32_t msg_size, msg_buf_size;
+    bool prepend_length_header; uint32_t length_header;
+  } attr;
+  char msg[MAX_MSG_SIZE];               // the actual bytes
+};
+ */
