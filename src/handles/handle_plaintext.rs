@@ -8,14 +8,52 @@ use plain::Plain;
 use crate::network::types;
 use crate::network::types::{conn_kind_t, event_type, packet_dir, tls_op};
 
+/// Most packets one direction keeps waiting for a match, about 1.6 MB. TC
+/// captures every TCP connection, and those without a probed TLS library never
+/// get a match: without a limit their packets would pile up.
+const MAX_QUEUED_PACKETS: usize = 1000;
+
 unsafe impl Plain for types::tc_data_event_t {}
 unsafe impl Plain for types::tls_data_event_t {}
 
+impl types::tc_data_event_t {
+    /// Number of TCP payload bytes in the packet, from its IP and TCP headers.
+    /// `length` can't tell: it counts the headers and Ethernet padding, and is
+    /// capped at `MAX_PACKET_LEN`. Call it only when `has_seq` is 1, which means
+    /// `tcp_seq()` (tc_monitor.bpf.c) found Ethernet, IPv4 or IPv6, then TCP.
+    pub fn payload_len(&self) -> u32 {
+        const ETH_LEN: usize = 14;
+        let data = &self.data;
+        let be16 = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]) as u32;
+
+        // ip_total: the IP header and everything after it.
+        let (ip_header, mut ip_total) = if data[ETH_LEN] >> 4 == 4 {
+            ((data[ETH_LEN] & 0x0f) as u32 * 4, be16(ETH_LEN + 2))
+        } else {
+            // IPv6's length field doesn't count its own 40-byte header.
+            match be16(ETH_LEN + 4) {
+                0 => (40, 0),
+                len => (40, 40 + len),
+            }
+        };
+        if ip_total == 0 {
+            // Over 64 KB (segmentation offload): the field can't hold the size.
+            // What was captured is only a lower bound, but it isn't 0.
+            ip_total = self.length.saturating_sub(ETH_LEN as u32);
+        }
+        let tcp = ETH_LEN + ip_header as usize;
+        let tcp_header = (data[tcp + 12] >> 4) as u32 * 4;
+        ip_total.saturating_sub(ip_header + tcp_header)
+    }
+
+    /// The seq just after the packet's last payload byte.
+    pub fn end_seq(&self) -> u32 {
+        self.seq.wrapping_add(self.payload_len())
+    }
+}
+
 /// Lets `four_tuple_t` be a `HashMap` key: the generated type derives neither
 /// `Eq` nor `Hash`. Both use every field but `_pad`.
-fn tuple_key(t: &types::four_tuple_t) -> (u8, u8, [u8; 16], [u8; 16], u16, u16) {
-    (t.family, t.l4proto, t.saddr, t.daddr, t.sport, t.dport)
-}
 impl PartialEq for types::four_tuple_t {
     fn eq(&self, other: &Self) -> bool {
         tuple_key(self) == tuple_key(other)
@@ -26,29 +64,6 @@ impl Hash for types::four_tuple_t {
     fn hash<H: Hasher>(&self, state: &mut H) {
         tuple_key(self).hash(state);
     }
-}
-
-/// Returns the packets that carried the ciphertext of `dir`'s front TLS event.
-/// That event's bytes run from its own seq up to `end`, the seq of the event
-/// after it. A packet's bytes run from its seq to its seq + TCP payload length,
-/// and need not start or stop where an event does. Going through the front of
-/// `dir.tc_data_events`:
-/// - a packet that ends at or before the event's seq carries bytes no known
-///   event produced (the TLS handshake, an alert, a retransmit, traffic from
-///   before sonde started): it's dropped;
-/// - a packet that overlaps the event's range and ends at or before `end` is
-///   removed and returned;
-/// - a packet that overlaps the range but goes past `end` also holds the start
-///   of the next event: a copy is returned and the packet stays queued;
-/// - a packet that starts at or past `end` belongs to a later event: it stays
-///   queued.
-/// Compare with wrapping subtraction, because seq wraps past 2^32. Call it
-/// before popping the event, and only once a packet that reaches `end` or
-/// starts past it has arrived, so that none of the event's packets are still
-/// on their way.
-fn take_traffic_data(dir: &mut Direction, end: u32) -> Vec<types::tc_data_event_t> {
-    
-    todo!()
 }
 
 /// One direction of a TCP connection: its packets and TLS events waiting to be
@@ -64,11 +79,6 @@ struct Direction {
     tls_data_events: VecDeque<types::tls_data_event_t>,
 }
 
-/// Most packets one direction keeps waiting for a match, about 1.6 MB. TC
-/// captures every TCP connection, and those without a probed TLS library never
-/// get a match: without a limit their packets would pile up.
-const MAX_QUEUED_PACKETS: usize = 1000;
-
 impl Direction {
     /// Puts `packet` in the packet queue at its place in sequence order. Drops
     /// it if a queued packet with the same seq already has all its bytes (a
@@ -83,7 +93,7 @@ impl Direction {
         }
         if at > 0
             && queue[at - 1].seq == packet.seq
-            && tcp_payload_len(&queue[at - 1]) >= tcp_payload_len(&packet)
+            && queue[at - 1].payload_len() >= packet.payload_len()
         {
             return;
         }
@@ -106,7 +116,7 @@ struct Connection {
 
 /// A TLS event and the packets that carried it. The callbacks only build
 /// these; a separate function prints or analyzes them.
-pub struct MatchedTls {
+pub struct Matched {
     /// The plaintext.
     pub tls: types::tls_data_event_t,
     /// In sequence order. The first and last can also hold bytes of the
@@ -129,42 +139,68 @@ pub struct PlaintextState {
     tuple_to_cookie: HashMap<types::four_tuple_t, u64>,
     /// Finished matches, oldest first. The callbacks push to it; the function
     /// that prints or analyzes them pops from it after each `ring.poll()`.
-    pub matched: VecDeque<MatchedTls>,
+    pub matched: VecDeque<Matched>,
+    /// TCP packets with no payload (SYN, ACK, FIN, RST), in the order TC saw
+    /// them. They carry no TLS bytes, so they're never matched. A FIN that
+    /// carries data goes to its connection's queue instead.
+    pub control: VecDeque<types::tc_data_event_t>,
 }
 
-/// Number of TCP payload bytes in the packet, from its IP and TCP headers.
-/// `length` can't tell: it counts the headers and Ethernet padding, and is
-/// capped at `MAX_PACKET_LEN`. Call it only when `has_seq` is 1, which means
-/// `tcp_seq()` (tc_monitor.bpf.c) found Ethernet, IPv4 or IPv6, then TCP.
-fn tcp_payload_len(packet: &types::tc_data_event_t) -> u32 {
-    const ETH_LEN: usize = 14;
-    let data = &packet.data;
-    let be16 = |at: usize| u16::from_be_bytes([data[at], data[at + 1]]) as u32;
+/// The fields of a tuple that decide whether two are the same.
+fn tuple_key(t: &types::four_tuple_t) -> (u8, u8, [u8; 16], [u8; 16], u16, u16) {
+    (t.family, t.l4proto, t.saddr, t.daddr, t.sport, t.dport)
+}
 
-    // ip_total: the IP header and everything after it.
-    let (ip_header, mut ip_total) = if data[ETH_LEN] >> 4 == 4 {
-        ((data[ETH_LEN] & 0x0f) as u32 * 4, be16(ETH_LEN + 2))
-    } else {
-        // IPv6's length field doesn't count its own 40-byte header.
-        match be16(ETH_LEN + 4) {
-            0 => (40, 0),
-            len => (40, 40 + len),
-        }
+/// Pops `dir`'s front TLS event and pushes it to `matched`, together with the
+/// packets that carried its ciphertext.
+/// That event's bytes run from its own seq up to `end`, the seq of the event
+/// after it. A packet's bytes run from its seq to its seq + TCP payload length,
+/// and need not start or stop where an event does. Going through the front of
+/// `dir.tc_data_events`:
+/// - a packet that ends at or before the event's seq carries bytes no known
+///   event produced (the TLS handshake, an alert, a retransmit, traffic from
+///   before sonde started): it's dropped;
+/// - a packet that overlaps the event's range and ends at or before `end` is
+///   moved to the match;
+/// - a packet that overlaps the range but goes past `end` also holds the start
+///   of the next event: the match gets a copy and the packet stays queued;
+/// - a packet that starts at or past `end` belongs to a later event: it stays
+///   queued.
+/// Compare with wrapping subtraction, because seq wraps past 2^32. Call it
+/// only once a packet that reaches `end` or starts past it has arrived, so that
+/// none of the event's packets are still on their way.
+fn match_traffic_data(dir: &mut Direction, end: u32, matched: &mut VecDeque<Matched>) {
+    /*front event: seq 1000,  end = 5000
+
+    queue before:  [900] [1000] [2400] [3800] [5000]
+    returned:            [1000] [2400] [3800]
+    queue after:                              [5000]
+    */
+    // Removed from the queue: the match owns it, and the next event becomes the front.
+    let tls_data = match dir.tls_data_events.pop_front() {
+        Some(p) => p,
+        None => return,
     };
-    if ip_total == 0 {
-        // Over 64 KB (segmentation offload): the field can't hold the size.
-        // What was captured is only a lower bound, but it isn't 0.
-        ip_total = packet.length.saturating_sub(ETH_LEN as u32);
-    }
-    let tcp = ETH_LEN + ip_header as usize;
-    let tcp_header = (data[tcp + 12] >> 4) as u32 * 4;
-    ip_total.saturating_sub(ip_header + tcp_header)
+
+    let start = tls_data.attr.seq;
+    // a <= b, for seqs that can wrap.
+    let le = |a: u32, b: u32| b.wrapping_sub(a) as i32 >= 0;
+
+    // Overlaps [start, end): starts before `end` and ends after `start`.
+    let matched_tc = dir.tc_data_events.iter()
+        .filter(|p| !le(end, p.seq) && !le(p.end_seq(), start))
+        .copied()
+        .collect();
+    
+    // Keep only the packets that go past `end`: the next event needs them.
+    dir.tc_data_events.retain(|p| !le(p.end_seq(), end));
+    matched.push_back(Matched { tls: tls_data, packets: matched_tc });
 }
 
 /// Callback for `rb`: `data` is one `struct tc_data_event_t`. Queues the packet
-/// in its connection.
-/// Drops packets that can't carry TLS bytes or can't be tied to a connection. Always
-/// returns 0, to keep polling: one bad record is no reason to stop.
+/// in its connection, or in `state.control` if it has no TCP payload.
+/// Drops packets that aren't TCP, and data packets that can't be tied to a
+/// connection. Always returns 0, to keep polling: one bad record is no reason to stop.
 pub fn handle_tc_data_event(state: &mut PlaintextState, data: &[u8]) -> i32 {
     let tc_data_event = match plain::from_bytes::<types::tc_data_event_t>(data) {
         Ok(p) => p,
@@ -173,6 +209,13 @@ pub fn handle_tc_data_event(state: &mut PlaintextState, data: &[u8]) -> i32 {
     // Not TCP.
     if tc_data_event.has_seq == 0 {
         return 0;
+    }
+
+    // ACK, SYN, FIN, RST. Before the cookie lookup, which would drop those of a
+    // connection not known yet (the first SYN of an incoming one).
+    let has_payload = tc_data_event.payload_len() > 0;
+    if !has_payload {
+        state.control.push_back(*tc_data_event);
     }
 
     let conn_id = &tc_data_event.conn_id;
@@ -192,8 +235,8 @@ pub fn handle_tc_data_event(state: &mut PlaintextState, data: &[u8]) -> i32 {
         _ => return 0,
     };
 
-    // ACK, SYN, FIN, ...: no TLS bytes.
-    if tcp_payload_len(tc_data_event) == 0 {
+    // Already in state.control: no TLS bytes to match.
+    if !has_payload {
         return 0;
     }
 
