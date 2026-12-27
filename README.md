@@ -1,6 +1,6 @@
 # sonde
 
-An eBPF based behavioural analysis tool for Linux. Now focused on
+An eBPF based behavioral analysis tool for Linux. Now focused on
 capturing plaintext network traffic
 ## Status
 
